@@ -8,7 +8,10 @@
   </div>
 
   <div class="rounded-xl overflow-hidden border border-slate-800 bg-black aspect-video">
-    <video id="player" controls class="w-full h-full"></video>
+    <!-- playsinline: senza, iOS Safari forza il fullscreen e il play inline
+         si comporta in modo erratico; webkit-playsinline copre le versioni
+         vecchie di Safari. Essenziale per lo smartphone. -->
+    <video id="player" controls playsinline webkit-playsinline class="w-full h-full"></video>
   </div>
 
   <p id="player-status" class="text-xs text-slate-500 mt-2"></p>
@@ -96,6 +99,7 @@
     var triedNoAudio = false;
     var triedRemux = false;
     var pendingRetry = null; // { fn, delay } — un retry rimandato mentre la scheda è in background
+    var playMode = 'mse'; // 'mse' (mpegts.js) o 'remux' (fMP4 nativo): il watchdog deve riaprire il percorso giusto
 
     function setStatus(msg) {
       statusEl.textContent = msg;
@@ -117,7 +121,16 @@
     }
 
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && pendingRetry) {
+      if (document.hidden) return;
+      // Ritorno in primo piano (tipico smartphone: schermo bloccato o app in
+      // background per un po'): il browser può aver messo in pausa il flusso
+      // e il buffer essere restato indietro. Riprendiamo SENZA ricaricare —
+      // se il buffer è stantio, il watchdog riatterrà sul live edge entro
+      // pochi secondi da solo.
+      if (!finished && video.currentSrc && video.paused && video.readyState >= 2) {
+        video.play().catch(function () { /* l'utente deciderà coi controlli */ });
+      }
+      if (pendingRetry) {
         var r = pendingRetry;
         pendingRetry = null;
         setTimeout(r.fn, r.delay);
@@ -182,6 +195,7 @@
     }
 
     function startRemux() {
+      playMode = 'remux';
       setStatus(<%- JSON.stringify(t('watch.trying_remux')) %> + (remuxRetryCount > 0 ? ' (' + remuxRetryCount + '/' + MAX_REMUX_RETRIES + ')' : ''));
       var trackQuery = '';
       if (chosenTracks) {
@@ -222,14 +236,32 @@
         return;
       }
       if (!mpegts.getFeatureList().mseLivePlayback) {
-        showError('Questo browser non supporta MediaSource Extensions per lo streaming live.');
+        // iOS Safari non ha MSE per MPEG-TS: invece di arrendersi subito con
+        // un messaggio (per giunta hardcoded in italiano), proviamo subito
+        // il fallback remux — fMP4 che Safari riproduce nativamente.
+        triedRemux = true;
+        tryRemuxFallback();
         return;
       }
       handlingError = false;
+      playMode = 'mse';
       var myToken = destroyToken;
       var config = { type: 'mse', isLive: true, url: tsUrl };
       if (triedNoAudio) config.hasAudio = false;
-      player = mpegts.createPlayer(config);
+      // Config pensata soprattutto per lo smartphone, dove MSE live è più
+      // fragile: demux in worker (non affolla il main thread di CPU deboli),
+      // pulizia automatica del SourceBuffer (la memoria che cresce senza
+      // fine è la causa tipica dei crash/ricaricamenti della scheda su
+      // mobile) e "latency chasing" per non accumulare ritardo sul live —
+      // un buffer che cresce senza controllo arriva a stalli lunghi appena
+      // la rete del telefono vacilla.
+      player = mpegts.createPlayer(config, {
+        enableWorker: true,
+        autoCleanupSourceBuffer: true,
+        liveBufferLatencyChasing: true,
+        liveBufferLatencyMaxLatency: 5,
+        liveBufferLatencyMinRemain: 0.5,
+      });
       player.attachMediaElement(video);
       player.load();
 
@@ -445,10 +477,83 @@
         });
     });
 
+    // ---- Stabilità su smartphone: watchdog anti-stallo + wake lock ----
+    // Su mobile il live si "congela" più spesso che su desktop: la rete del
+    // telefono vacilla (WiFi↔cellulare), il browser azzuma la scheda, il
+    // decoder fatica. Il watchdog riconosce gli stalli e interviene nella
+    // maniera meno invasiva: prima prova a riatterrare sul punto più
+    // recente del buffer ("live edge"); solo se il buffer è vuoto o stantio
+    // riapre il flusso, usando lo STESSO budget di retry del gestore ERROR.
+    // Il budget però si ricarica dopo ~1 minuto di riproduzione stabile:
+    // su una partita di 90 minuti tre intoppi casuali non devono portare
+    // al messaggio di errore finale.
+    var stallChecks = 0;
+    var healthyChecks = 0;
+    var lastTickTime = -1;
+    var chasedThisStall = false;
+    setInterval(function () {
+      if (finished) return;
+      if (video.paused || !video.currentSrc) { stallChecks = 0; lastTickTime = video.currentTime; return; }
+      if (video.currentTime !== lastTickTime && video.readyState >= 3) {
+        // Tutto regolare: il tempo avanza e ci sono dati futuri nel buffer.
+        stallChecks = 0;
+        chasedThisStall = false;
+        healthyChecks = Math.min(healthyChecks + 1, 15);
+        if (healthyChecks >= 15 && retryCount > 0) retryCount = 0;
+        lastTickTime = video.currentTime;
+        return;
+      }
+      healthyChecks = 0;
+      lastTickTime = video.currentTime;
+      stallChecks += 1;
+      if (stallChecks < 2) return; // ~8 s di stalli consecutivi prima di toccare qualcosa
+
+      var buffered = video.buffered;
+      if (!chasedThisStall && buffered.length && buffered.end(buffered.length - 1) > video.currentTime + 1) {
+        // Il buffer è più avanti di noi: salta al vivo, senza riaprire nulla.
+        chasedThisStall = true;
+        setStatus(<%- JSON.stringify(t('watch.stall_chasing')) %>);
+        try { video.currentTime = buffered.end(buffered.length - 1) - 0.5; } catch (e) { /* ignora */ }
+        video.play().catch(function () { /* ignora */ });
+        stallChecks = 0;
+        return;
+      }
+      if (retryCount < MAX_RETRIES) {
+        retryCount += 1;
+        setStatus(<%- JSON.stringify(t('watch.stall_reconnecting')) %> + ' (' + retryCount + '/' + MAX_RETRIES + ')');
+        var restart = playMode === 'remux' ? startRemux : startPlayer;
+        destroyPlayer();
+        scheduleRetry(restart, 1500);
+        stallChecks = 0;
+      }
+    }, 4000);
+
+    // Wake Lock: evita che lo schermo si blocchi a metà partita — il lock
+    // dello schermo è una delle cause principali di interruzioni su
+    // smartphone. Supportato da Chrome/Edge/Safari 16.4+; altrove è un
+    // no-op silenzioso. Si tiene acceso finché il video riproduce, si
+    // rilascia in pausa, e si ri-richiede al ritorno in primo piano
+    // (il browser lo rilascia da solo quando la scheda si nasconde).
+    var wakeLock = null;
+    function requestWakeLock() {
+      if (!('wakeLock' in navigator)) return;
+      navigator.wakeLock.request('screen').then(function (l) { wakeLock = l; }).catch(function () { /* negato: pazienza */ });
+    }
+    function releaseWakeLock() {
+      if (!wakeLock) return;
+      try { wakeLock.release(); } catch (e) { /* ignora */ }
+      wakeLock = null;
+    }
+    video.addEventListener('play', function () { if (!video.paused) requestWakeLock(); });
+    video.addEventListener('pause', releaseWakeLock);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && !video.paused && video.currentSrc) requestWakeLock();
+    });
+
     setStatus(<%- JSON.stringify(t('watch.trying_ts')) %>);
     startPlayer();
 
-    window.addEventListener('beforeunload', destroyPlayer);
+    window.addEventListener('beforeunload', function () { releaseWakeLock(); destroyPlayer(); });
   })();
 </script>
 

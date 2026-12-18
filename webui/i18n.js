@@ -394,6 +394,8 @@ const STRINGS = {
     'watch.trying_hls': 'Trying HLS playback…',
     'watch.trying_ts': 'Trying MPEG-TS playback…',
     'watch.retrying': 'Unstable connection, retrying…',
+    'watch.stall_chasing': 'stream stalled — catching up to the live edge…',
+    'watch.stall_reconnecting': 'unstable stream, reconnecting',
     'watch.click_to_play': 'Ready — press ▶ to start playback',
     'watch.trying_no_audio': 'Trying without audio (audio track likely unsupported)…',
     'watch.playing_no_audio': "▶ Playing without audio — this stream's audio track isn't supported by the browser",
