@@ -16,6 +16,21 @@
 
   <p id="player-status" class="text-xs text-slate-500 mt-2"></p>
 
+  <!-- Selettore del transport di riproduzione: la catena automatica è
+       HLS → MPEG-TS → remux, ma quando un transport si comporta male su
+       una rete/driver specifici l'utente può fissarlo a mano (la scelta
+       persiste in localStorage e vale per tutti i canali) -->
+  <div class="flex items-center gap-2 mt-1.5 text-xs text-slate-500">
+    <label for="source-mode" class="whitespace-nowrap"><%= t('watch.source_label') %></label>
+    <select id="source-mode"
+            class="rounded-lg bg-slate-950 border border-slate-800 px-2 py-1 text-xs max-w-full">
+      <option value="auto"><%= t('watch.source_auto') %></option>
+      <option value="hls"><%= t('watch.source_hls') %></option>
+      <option value="ts"><%= t('watch.source_ts') %></option>
+      <option value="remux"><%= t('watch.source_remux') %></option>
+    </select>
+  </div>
+
   <div id="stream-info" class="hidden mt-3 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-400 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1"></div>
 
   <div id="tracks-box" class="mt-3 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-400">
@@ -92,12 +107,23 @@
   </details>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
 <script>
   (function () {
-    // Solo MPEG-TS via acexy: infrastruttura collaudata (usata anche dalle
-    // playlist).
+    // Catena di transport provata dal player, in ordine di preferenza:
+    //   1. HLS nativo dell'engine (hls.js) — l'engine segmenta lui stesso il
+    //      flusso, il browser si limita a bufferizzare e decodificare: è il
+    //      modo in cui l'engine è progettato per il playback web e il
+    //      transport più stabile per il live (niente demux/remux in tempo
+    //      reale lato client, cuscini ampi e gestione retry matura);
+    //   2. MPEG-TS via acexy (mpegts.js) — il fallback storico, con la sua
+    //      catena interna (senza audio → remux fMP4);
+    //   3. remux fMP4 — ultima spiaggia, bypassa del tutto MSE.
+    // Il selettore "Playback mode" sotto il player fissa a mano uno dei
+    // tre transport quando l'utente sa già quale funziona meglio da lui.
     var tsUrl = <%- JSON.stringify(tsProxyUrl) %>;
+    var hlsProxyUrl = <%- JSON.stringify(hlsProxyUrl) %>;
     var acestreamId = <%- JSON.stringify(channel.acestream_id) %>;
     var video = document.getElementById('player');
     var errorBox = document.getElementById('player-error');
@@ -112,7 +138,25 @@
     var triedNoAudio = false;
     var triedRemux = false;
     var pendingRetry = null; // { fn, delay } — un retry rimandato mentre la scheda è in background
-    var playMode = 'mse'; // 'mse' (mpegts.js) o 'remux' (fMP4 nativo): il watchdog deve riaprire il percorso giusto
+    // 'mse' (mpegts.js) | 'hls' (hls.js) | 'hls-native' (HLS nativo, iOS) |
+    // 'remux' (fMP4): il watchdog deve riaprire il percorso giusto.
+    var playMode = 'mse';
+    // Transport forzato col selettore (persistente in localStorage).
+    var forcedMode = 'auto';
+    var SOURCE_KEY = 'acestream-watch-source';
+    try {
+      var storedMode = localStorage.getItem(SOURCE_KEY);
+      if (storedMode === 'hls' || storedMode === 'ts' || storedMode === 'remux') forcedMode = storedMode;
+    } catch (e) { /* localStorage negato (es. browsing privato): auto */ }
+    // Fallimenti HLS consecutivi in questa pagina: dopo MAX_HLS_FAILURES la
+    // catena automatica smette di riprovarlo a ogni riapertura del watchdog
+    // (altrimenti ogni stallo riporterebbe prima su un transport che qui
+    // non funziona) e va diretta a MPEG-TS. Un fallimento del manifest
+    // (engine che non risponde con un m3u8) abandona subito: non è un
+    // intoppo transitorio, è "HLS non c'è".
+    var hlsFailures = 0;
+    var MAX_HLS_FAILURES = 2;
+    var hlsAbandoned = false;
 
     function setStatus(msg) {
       statusEl.textContent = msg;
@@ -242,6 +286,201 @@
       });
     }
 
+    // ---- Dispatch del transport: un solo punto da cui parte ogni (ri)avvio ----
+    function startPlayback() {
+      if (chosenTracks) return startRemux(); // tracce scelte: solo remux
+      if (forcedMode === 'hls') return startHls();
+      if (forcedMode === 'ts') return startPlayer();
+      if (forcedMode === 'remux') return startRemux();
+      // Auto: HLS prima; se in questa pagina ha già esaurito i suoi fallimenti,
+      // direttamente la catena MPEG-TS (che a sua volta sa fare no-audio/remux).
+      if (!hlsAbandoned) return startHls();
+      return startPlayer();
+    }
+
+    function hlsFallbackToTs(detail) {
+      if (forcedMode === 'hls') {
+        // HLS richiesto esplicitamente: niente catena da seguire — l'utente
+        // vede l'errore e può cambiare modalità dal selettore.
+        showError(detail || <%- JSON.stringify(t('watch.hls_failed')) %>);
+        return;
+      }
+      hlsAbandoned = true;
+      setStatus(<%- JSON.stringify(t('watch.hls_fallback_ts')) %>);
+      destroyPlayer();
+      setTimeout(startPlayer, 300);
+    }
+
+    // Transport primario: HLS nativo dell'engine via hls.js. Il manifest
+    // arriva dal proxy same-origin (/stream-proxy/hls/...) che serve il
+    // playlist dell'engine riscritta — vedi streamProxy.js.
+    function startHls() {
+      if (chosenTracks) return startRemux();
+      if (typeof Hls === 'undefined') {
+        // CDN di hls.js irraggiungibile: la catena continua con MPEG-TS.
+        hlsAbandoned = true;
+        startPlayer();
+        return;
+      }
+      if (!Hls.isSupported()) {
+        // Niente MSE (iOS Safari): HLS però il browser lo sa suonare da
+        // solo — <video src=manifest.m3u8> è il playback nativo di Safari.
+        if (video.canPlayType('application/vnd.apple.mpegurl')) return startNativeHls();
+        // Né MSE né HLS nativo (browser molto datati): remux diretto.
+        if (forcedMode !== 'hls') {
+          hlsAbandoned = true;
+          triedRemux = true;
+          tryRemuxFallback();
+          return;
+        }
+        showError(<%- JSON.stringify(t('watch.hls_failed')) %>);
+        return;
+      }
+      handlingError = false;
+      playMode = 'hls';
+      var myToken = destroyToken;
+      setStatus(<%- JSON.stringify(t('watch.trying_hls')) %> + (hlsFailures > 0 ? ' (' + (hlsFailures + 1) + '/' + (MAX_HLS_FAILURES + 1) + ')' : ''));
+      // Config "buffer-first" per il live: tenersi ~6 segmenti dietro il
+      // bordo live (l'engine segmenta in ~2s → ~12s di cuscino) e bufferare
+      // fino a 30-120s avanti. NIENTE forzatura di latenza massima: hls.js
+      // non deve mai rincorrere il vivo da solo (ogni inseguimento è un seek
+      // = stallo percepito su reti lente); se il playhead resta indietro si
+      // occupa il watchdog, che riatterrà sul live edge solo quando serve.
+      var hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        liveSyncDurationCount: 6,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 120,
+        backBufferLength: 45,
+        maxBufferSize: 120 * 1000 * 1000,
+        // Retry generosi: il live P2P ha buchi transitori, non devono
+        // degenerare in "HLS fallito" dopo un primo scarto di rete.
+        manifestLoadingMaxRetry: 3,
+        manifestLoadingRetryDelay: 1000,
+        manifestLoadingMaxRetryTimeout: 8000,
+        levelLoadingMaxRetry: 6,
+        levelLoadingRetryDelay: 1000,
+        fragLoadingMaxRetry: 10,
+        fragLoadingRetryDelay: 1000,
+        fragLoadingMaxRetryTimeout: 16000,
+      });
+      player = hls; // destroyPlayer() chiama .destroy() su qualunque player
+      hls.attachMedia(video);
+      hls.loadSource(hlsProxyUrl);
+
+      // Info tecniche del flusso (riusa la stessa griglia di mpegts.js)
+      function updateHlsInfo(level) {
+        if (myToken !== destroyToken) return;
+        var streamInfoEl = document.getElementById('stream-info');
+        if (!streamInfoEl || !level) return;
+        var rows = [];
+        if (level.width && level.height) rows.push([<%- JSON.stringify(t('watch.info_resolution')) %>, level.width + '×' + level.height]);
+        var fps = level.attrs && (level.attrs['FRAME-RATE'] || level.attrs['frame-rate']);
+        if (fps) rows.push([<%- JSON.stringify(t('watch.info_fps')) %>, fps + ' fps']);
+        if (level.bitrate) rows.push([<%- JSON.stringify(t('watch.info_video_bitrate')) %>, Math.round(level.bitrate / 1000) + ' kbps']);
+        var estKbps = hls.bandwidthEstimate ? Math.round(hls.bandwidthEstimate / 1000) : 0;
+        if (estKbps) rows.push([<%- JSON.stringify(t('watch.info_speed')) %>, estKbps + ' kbps']);
+        if (!rows.length) return;
+        streamInfoEl.innerHTML = rows.map(function (r) {
+          return '<div><span class="text-slate-600">' + r[0] + ':</span> <span class="text-slate-300">' + r[1] + '</span></div>';
+        }).join('');
+        streamInfoEl.classList.remove('hidden');
+      }
+      hls.on(Hls.Events.LEVEL_SWITCHED, function (ev, data) {
+        updateHlsInfo(hls.levels && hls.levels[data.level]);
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, function () {
+        video.play().then(function () {
+          setStatus(<%- JSON.stringify(t('watch.playing_hls')) %>);
+        }).catch(function (err) {
+          if (err && err.name === 'NotAllowedError') {
+            setStatus(<%- JSON.stringify(t('watch.click_to_play')) %>);
+          } else {
+            console.warn('[watch] hls play() failed:', err && err.message);
+          }
+        });
+      });
+      hls.on(Hls.Events.ERROR, function (ev, data) {
+        if (myToken !== destroyToken) return;
+        if (finished || handlingError || !data.fatal) return;
+        handlingError = true;
+        console.error('[watch] hls fatal error:', data.type, data.details);
+
+        // Errore media: hls.js ha un suo recupero dedicato (riappende i
+        // buffer ripulendo le discontinuità) — molto più gentile di un
+        // riavvio pieno. Due tentativi, poi si scende di livello.
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && (hls.mediaErrorRecoveryCount || 0) < 2) {
+          hls.mediaErrorRecoveryCount = (hls.mediaErrorRecoveryCount || 0) + 1;
+          handlingError = false;
+          try { hls.recoverMediaError(); return; } catch (e) { /* si prosegue col fallback */ }
+        }
+
+        // Manifest mai riuscito a caricarsi = qui HLS proprio non c'è
+        // (engine senza endpoint HLS, id morto, network giù): si abandona
+        // subito, senza bruciare il budget di retry del watchdog.
+        var manifestFailed =
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+          data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+          data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR;
+        if (manifestFailed) {
+          hlsFailures = MAX_HLS_FAILURES + 1; // fallimento definitivo, nessun retry
+        } else {
+          hlsFailures += 1;
+        }
+
+        // In auto: ancora un tentativo prima di arrendersi su HLS; in
+        // modalità forzata HLS si riappena finché il budget non esaurisce.
+        if (!manifestFailed && hlsFailures <= MAX_HLS_FAILURES) {
+          var delay = 1500 * hlsFailures;
+          setStatus(<%- JSON.stringify(t('watch.retrying')) %> + ' (HLS ' + hlsFailures + '/' + MAX_HLS_FAILURES + ')');
+          destroyPlayer();
+          scheduleRetry(startPlayback, delay);
+          return;
+        }
+        hlsFallbackToTs(String(data.type) + ' — ' + String(data.details || ''));
+      });
+    }
+
+    // HLS nativo (Safari/iOS, niente MSE): il <video> legge direttamente il
+    // nostro manifest — Safari ha una sua gestione del live buffering molto
+    // più robusta di qualunque cosa si possa costruire sopra il remux.
+    function startNativeHls() {
+      if (chosenTracks) return startRemux();
+      handlingError = false;
+      playMode = 'hls-native';
+      var myToken = destroyToken;
+      setStatus(<%- JSON.stringify(t('watch.trying_native_hls')) %>);
+      video.src = hlsProxyUrl;
+      video.load();
+      var onError = function () {
+        if (myToken !== destroyToken) return;
+        if (finished || handlingError) return;
+        handlingError = true;
+        video.removeEventListener('error', onError);
+        var detail = video.error ? ('code ' + video.error.code + (video.error.message ? ' — ' + video.error.message : '')) : '(no detail)';
+        console.error('[watch] native HLS error:', detail);
+        if (forcedMode === 'hls') {
+          showError(<%- JSON.stringify(t('watch.hls_failed')) %>);
+          return;
+        }
+        hlsAbandoned = true; // qui non c'è mpegts.js: la catena salta a remux
+        triedRemux = true;
+        tryRemuxFallback();
+      };
+      video.addEventListener('error', onError);
+      video.play().then(function () {
+        setStatus(<%- JSON.stringify(t('watch.playing_hls')) %>);
+      }).catch(function (err) {
+        if (err && err.name === 'NotAllowedError') {
+          setStatus(<%- JSON.stringify(t('watch.click_to_play')) %>);
+        } else {
+          console.warn('[watch] native HLS play() failed:', err && err.message);
+        }
+      });
+    }
+
     function startPlayer() {
       if (chosenTracks) return; // l'utente ha scelto una traccia: si usa solo il remux
       if (typeof mpegts === 'undefined') {
@@ -259,21 +498,28 @@
       handlingError = false;
       playMode = 'mse';
       var myToken = destroyToken;
+      // Solo su avvio "fresco" (prima apertura, modalità forzata TS, cambio
+      // del selettore): nei retry il messaggio di retry già impostato dal
+      // chiamante non va sovrascritto.
+      if (retryCount === 0) setStatus(<%- JSON.stringify(t('watch.trying_ts')) %>);
       var config = { type: 'mse', isLive: true, url: tsUrl };
       if (triedNoAudio) config.hasAudio = false;
       // Config pensata soprattutto per lo smartphone, dove MSE live è più
-      // fragile: demux in worker (non affolla il main thread di CPU deboli),
-      // pulizia automatica del SourceBuffer (la memoria che cresce senza
+      // fragile: demux in worker (non affolla il main thread di CPU deboli)
+      // e pulizia automatica del SourceBuffer (la memoria che cresce senza
       // fine è la causa tipica dei crash/ricaricamenti della scheda su
-      // mobile) e "latency chasing" per non accumulare ritardo sul live —
-      // un buffer che cresce senza controllo arriva a stalli lunghi appena
-      // la rete del telefono vacilla.
+      // mobile). "Latency chasing" buffer-first: il cuscino tollerato prima
+      // di inseguire il live è 10s (era 5s) e l'inseguimento non scava mai
+      // sotto 1s di riserva (era 0.5s) — con il tetto a 5s, su una rete
+      // lenta, il player inseguiva il bordo live in continuazione e ogni
+      // inseguimento è un seek, cioè lo stallo che si voleva evitare.
+      // Meglio qualche secondo di ritardo in più che un loop di freeze.
       player = mpegts.createPlayer(config, {
         enableWorker: true,
         autoCleanupSourceBuffer: true,
         liveBufferLatencyChasing: true,
-        liveBufferLatencyMaxLatency: 5,
-        liveBufferLatencyMinRemain: 0.5,
+        liveBufferLatencyMaxLatency: 10,
+        liveBufferLatencyMinRemain: 1,
       });
       player.attachMediaElement(video);
       player.load();
@@ -534,9 +780,14 @@
       if (retryCount < MAX_RETRIES) {
         retryCount += 1;
         setStatus(<%- JSON.stringify(t('watch.stall_reconnecting')) %> + ' (' + retryCount + '/' + MAX_RETRIES + ')');
-        var restart = playMode === 'remux' ? startRemux : startPlayer;
+        var restart = playMode === 'remux' ? startRemux
+                    : (playMode === 'hls' || playMode === 'hls-native') ? startPlayback
+                    : startPlayer;
+        // Backoff crescente: i retry ravvicinati su un engine slow si
+        // pestano i piedi a vicenda (le connessioni si sovrappongono e il
+        // buffer riparte da zero ogni volta) — meglio allargare i tempi.
         destroyPlayer();
-        scheduleRetry(restart, 1500);
+        scheduleRetry(restart, 1500 + retryCount * 750);
         stallChecks = 0;
       }
     }, 4000);
@@ -563,8 +814,38 @@
       if (!document.hidden && !video.paused && video.currentSrc) requestWakeLock();
     });
 
-    setStatus(<%- JSON.stringify(t('watch.trying_ts')) %>);
-    startPlayer();
+    // ---- Selettore del playback mode (HLS / MPEG-TS / remux) ----
+    var sourceSel = document.getElementById('source-mode');
+    if (sourceSel) sourceSel.value = forcedMode;
+    if (sourceSel) sourceSel.addEventListener('change', function () {
+      forcedMode = sourceSel.value;
+      try { localStorage.setItem(SOURCE_KEY, forcedMode); } catch (e) { /* niente persistenza, pazienza */ }
+      finished = false;
+      handlingError = false;
+      errorBox.classList.add('hidden');
+      var failover = document.getElementById('failover-box');
+      if (failover) failover.classList.add('hidden');
+      // Il cambio di transport riparte pulito: budget di retry azzerati e,
+      // se una traccia specifica era selezionata (che forza il remux), si
+      // torna ad automatico — due scelte manuali in conflitto non coesistono.
+      retryCount = 0;
+      remuxRetryCount = 0;
+      triedNoAudio = false;
+      triedRemux = false;
+      hlsFailures = 0;
+      hlsAbandoned = false;
+      if (chosenTracks) {
+        chosenTracks = null;
+        var audioReset = document.getElementById('tracks-audio');
+        var videoReset = document.getElementById('tracks-video');
+        if (audioReset) audioReset.value = '';
+        if (videoReset) videoReset.value = '';
+      }
+      destroyPlayer();
+      setTimeout(startPlayback, 150);
+    });
+
+    startPlayback();
 
     window.addEventListener('beforeunload', function () { releaseWakeLock(); destroyPlayer(); });
   })();

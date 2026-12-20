@@ -774,23 +774,28 @@ app.post('/channels/epg-match/apply', (req, res) => {
   res.json({ applied });
 });
 
-// Player web integrato (mpegts.js via MSE): evita che il browser scarichi
-// il flusso invece di riprodurlo, attraverso un proxy same-origin (vedi
-// streamProxy.js) perché acexy non manda header CORS e le richieste
-// fetch() di mpegts.js verrebbero altrimenti bloccate dal browser (a
-// differenza della navigazione diretta a un link, che funziona sempre
-// perché non passa da CORS).
-// NB: usiamo solo MPEG-TS via acexy, non HLS via engine nativo — l'HLS
-// nativo richiede riscrivere il manifest e instradare ogni segmento, mai
-// verificato contro un manifest reale (nessun accesso di rete in questo
-// ambiente di sviluppo) e risultato inaffidabile nell'uso reale (404).
-// acexy è invece infrastruttura collaudata (usata anche dalle playlist).
+// Player web integrato: catena di transport provati in ordine dal player
+// stesso (vedi watch.ejs):
+//   1. HLS nativo dell'engine (hls.js) — l'engine segmenta lui stesso il
+//      flusso, niente demux/remux in tempo reale lato browser: è il
+//      transport più stabile per il live, e serve più client contemporanei;
+//   2. MPEG-TS via acexy (mpegts.js) — il fallback storico;
+//   3. niente audio → remux fMP4 (ffmpeg) — ultima spiaggia.
+// Tutti e tre passano dal proxy same-origin (vedi streamProxy.js) perché
+// acexy e engine non mandano header CORS e le fetch dei player verrebbero
+// bloccate dal browser (a differenza della navigazione diretta a un link,
+// che non passa da CORS).
+// NB: l'HLS NON può passare da acexy — espone solo /ace/getstream — quindi
+// va diretto all'engine (upstream risolto in streamProxy.js), che per
+// manifest e segmenti serve più client senza il limite "un client per
+// canale" di /ace/getstream.
 function buildStreamUrls(req, acestreamId) {
   const acexyBaseUrl = getSetting('acexy_base_url', 'http://acexy:8080').replace(/\/$/, '');
   const tsUrl = `${acexyBaseUrl}/ace/getstream?id=${acestreamId}`;
   const proxyBase = `${req.protocol}://${req.get('host')}`;
   const tsProxyUrl = `${proxyBase}/stream-proxy/ts/${acestreamId}`;
-  return { tsUrl, tsProxyUrl };
+  const hlsProxyUrl = `${proxyBase}/stream-proxy/hls/${acestreamId}/manifest.m3u8`;
+  return { tsUrl, tsProxyUrl, hlsProxyUrl };
 }
 
 app.get('/watch/:id', (req, res) => {
@@ -822,8 +827,8 @@ app.get('/watch/:id', (req, res) => {
         a.name.localeCompare(b.name)
     );
   }
-  const { tsUrl, tsProxyUrl } = buildStreamUrls(req, channel.acestream_id);
-  render(res, 'watch', { title: channel.name, channel, streamUrl: tsUrl, tsProxyUrl, alternates, embed: req.query.embed === '1' });
+  const { tsUrl, tsProxyUrl, hlsProxyUrl } = buildStreamUrls(req, channel.acestream_id);
+  render(res, 'watch', { title: channel.name, channel, streamUrl: tsUrl, tsProxyUrl, hlsProxyUrl, alternates, embed: req.query.embed === '1' });
 });
 
 // Come /watch/:id ma per contenuti non ancora salvati come canale (es. un
@@ -850,12 +855,12 @@ app.get('/watch-direct', async (req, res) => {
   if (!/^[a-fA-F0-9]{40}$/.test(acestreamId)) return res.status(400).send(reqT()('errors.invalid_acestream_id'));
   const saved = db.prepare('SELECT name FROM channels WHERE acestream_id = ?').get(acestreamId);
   const name = (saved && saved.name) || (req.query.name || '').trim() || 'Stream';
-  const { tsUrl, tsProxyUrl } = buildStreamUrls(req, acestreamId);
+  const { tsUrl, tsProxyUrl, hlsProxyUrl } = buildStreamUrls(req, acestreamId);
   // alternates: [] serve — il template watch.ejs fa riferimento alla
   // variabile e con EJS un local mai passato è un ReferenceError, non
   // semplicemente undefined (era la causa del 500 "Rendering error" su
   // ogni apertura da Cerca / canali per partita).
-  render(res, 'watch', { title: name, channel: { id: null, name, acestream_id: acestreamId }, streamUrl: tsUrl, tsProxyUrl, alternates: [] });
+  render(res, 'watch', { title: name, channel: { id: null, name, acestream_id: acestreamId }, streamUrl: tsUrl, tsProxyUrl, hlsProxyUrl, alternates: [] });
 });
 
 // Il pulsante "VLC" NON usa lo schema vlc:// — verificato contro il

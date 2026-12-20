@@ -42,7 +42,7 @@ Donations don't fund further development — this project is maintained regardle
 ## ✨ Features
 
 - **🏠 Dashboard** — stack overview at a glance, programs starting in the next 2 hours, your team's upcoming matches, "Continue watching"
-- **📡 Live TV** — what's on now/next for every channel, built-in web player, one-click cast to VLC, search across today's full schedule, favorites
+- **📡 Live TV** — what's on now/next for every channel, built-in web player (engine-native HLS with automatic fallback to MPEG-TS and server-side remux, plus a manual playback-mode selector), one-click cast to VLC, search across today's full schedule, favorites
 - **📺 Channels** — import from URL/M3U/file with per-source auto-refresh, bulk manage, online/offline checks, smart tvg-id/EPG matching even across alphabets (one channel at a time, or in bulk with a preview of every proposed mapping and manual fix before anything is saved), audio/video track selection, automatic failover to alternate streams
 - **🔍 Search** — AceStream catalog search with category filters and one-click bulk import; paste an `acestream://` link or bare ID to play/add that stream directly; catalog infohashes are resolved to Content IDs before playing or importing, so streams found via search actually play
 - **📃 Playlist** — MPEG-TS and HLS links plus combined EPG export (advertised in the M3U header as url-tvg, so players pick the guide up automatically), per-source EPG stats, optional program-title translation
@@ -316,7 +316,7 @@ Raise `ACEXY_NO_RESPONSE_TIMEOUT` (try `60s`), check the P2P port is actually re
 <details>
 <summary>Web player fails, but VLC/AcePlayer play the same link fine</summary>
 
-The web player automatically falls back through several strategies before giving up: retries, then video-only (in case the audio track uses a codec MediaSource Extensions can't decode, like AC-3), then finally a server-side remux to fragmented MP4 (via `ffmpeg`, video stream-copied so it's cheap, audio forced to AAC) played through the plain `<video>` element — this bypasses MediaSource Extensions entirely, sidestepping Chromium's (Chrome/Edge) stricter MSE validation that Firefox tolerates. This fixes many, but not all, previously-failing streams.
+The web player automatically falls back through several strategies before giving up: **HLS via the engine's native `/ace/manifest.m3u8`** (hls.js — the engine segments the stream itself and the browser just buffers/decodes), then **MPEG-TS via acexy** (mpegts.js) with retries, then video-only (in case the audio track uses a codec MediaSource Extensions can't decode, like AC-3), then finally a server-side remux to fragmented MP4 (via `ffmpeg`, video stream-copied so it's cheap, audio forced to AAC) played through the plain `<video>` element — this bypasses MediaSource Extensions entirely, sidestepping Chromium's (Chrome/Edge) stricter MSE validation that Firefox tolerates. On iOS Safari (no MSE) the player uses Safari's own native HLS instead of the remux. This fixes many, but not all, previously-failing streams. You can also force a specific transport with the **Playback mode** selector under the player (Auto / HLS / MPEG-TS / remux — the choice is remembered in your browser).
 
 **Known limitation**: a minority of streams have a genuine H.264 bitstream irregularity (some encoders don't repeat SPS/PPS parameter sets correctly before every keyframe) that trips up `ffmpeg`'s own parser too — confirmed via its `non-existing PPS referenced` warning, persisting even with a generous analysis window. Firefox's own MSE implementation happens to tolerate this specific quirk; Chromium's stricter validation and `ffmpeg`'s parser both don't. For these streams, VLC/AcePlayer (or Firefox) remain the reliable option — the direct link is always shown under the player.
 </details>
@@ -333,9 +333,14 @@ Uses the [caomingjun/warp](https://github.com/cmj2002/warp-docker) image, which 
 </details>
 
 <details>
-<summary>Web player is unstable (stalls/errors), especially with more than one viewer</summary>
+<summary>Web player is unstable (freezes, frame reloads, buffering), especially on mobile or with more than one viewer</summary>
 
-Check Settings → "HTTP playback engine URL". If it's pointed at a plain AceStream engine without multiplexing (not acexy), the web player's own retry logic — which makes closely-spaced, sometimes briefly-overlapping requests — can conflict with itself, since such an engine only tolerates one connection at a time. Point this field at acexy (or leave it blank to fall back to the M3U/TS playlist URL, which is normally acexy already) to fix it. This is expected behavior, not a bug: a non-multiplexing engine trades stability for lower latency, and only really works well with exactly one connection at a time.
+Since v3.18.0 the web player's primary transport is the **engine's native HLS output** (`/ace/manifest.m3u8`, played with hls.js): the engine segments the stream itself and hls.js keeps a wide buffer (~12s behind the live edge, 30-120s ahead), which absorbs the network wobbles that used to freeze the raw MPEG-TS feed. If it still misbehaves:
+
+1. **Switch the "Playback mode" selector** under the player — Auto tries HLS first and falls back automatically, but if one transport is consistently bad on your network you can pin HLS, MPEG-TS, or the server-side MP4 remux (the choice is remembered). The status line under the player always tells you which transport is active.
+2. **Check Settings → "HTTP playback engine URL"** if MPEG-TS is the mode misbehaving: pointing it at a plain engine without multiplexing conflicts with the player's retries, since such an engine tolerates only one connection at a time. Point it at acexy (or leave it blank to fall back to the M3U/TS playlist URL, normally acexy already). The HLS transport is unaffected — it doesn't go through acexy at all (acexy only proxies `/ace/getstream`), it talks to the engine directly, which serves manifest/segments to multiple clients fine.
+3. **Multiple viewers**: with MPEG-TS each viewer costs an engine connection — another reason to keep that mode on acexy. HLS viewers share the engine's segment server and don't collide.
+4. **Engine logs**: `docker compose logs acestream` and `docker compose logs acexy` show whether the stream itself is losing peers (buffering there = buffering everywhere, player-side fixes can't help a starved engine).
 </details>
 
 <details>
@@ -423,7 +428,8 @@ This project builds on the work of others — all the actual streaming plumbing 
 
 - **[acexy](https://github.com/Javinator9889/acexy)** by [Javinator9889](https://github.com/Javinator9889) — the multiplexing proxy that lets multiple clients/channels share one engine without colliding. This project wouldn't be usable by more than one viewer at a time without it.
 - **[AceStream](https://acestream.org/)** — the underlying P2P streaming engine everything here is built around.
-- **[mpegts.js](https://github.com/xqq/mpegts.js)** by [xqq](https://github.com/xqq) — powers the in-browser web player.
+- **[hls.js](https://github.com/video-dev/hls.js)** by the video-dev community — plays the engine's native HLS output in the web player, with live buffering logic purpose-built for broadcasts.
+- **[mpegts.js](https://github.com/xqq/mpegts.js)** by [xqq](https://github.com/xqq) — the MPEG-TS fallback path of the in-browser web player.
 
 Built with the help of [Claude](https://claude.ai) (Anthropic) — used throughout development for debugging, writing code, and documentation.
 
