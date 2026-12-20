@@ -915,6 +915,37 @@ app.get('/vlc-direct.m3u', async (req, res) => {
   sendSingleChannelM3U(res, name, acestreamId, tsUrl);
 });
 
+// ---------- Helper Windows "acevlc://" (lancio VLC in un click vero) ----------
+// Il .m3u inline (sopra) ha un punto debole fuori dal nostro controllo:
+// una volta in mano al browser/OS, il file apre l'app associata a .m3u —
+// e su Windows 10/11 quella app di default è spesso "Media Player", NON
+// VLC. Risultato riportato dagli utenti: si apre una finestra di player
+// che non suona nulla (Media Player non sa riprodurre un flusso TS live
+// dell'engine). Il helper aggira il problema alla radice: acevlc-setup.bat
+// registra (una volta sola, HKCU, niente admin) un protocollo acevlc://
+// che passa l'URL dello stream ad acevlc-launch.vbs, il quale toglie il
+// prefisso, decodifica e lancia VLC direttamente — senza mai toccare le
+// associazioni dei file. I due file vivono in webui/vlc-helper/ e vengono
+// serviti qui con attachment esplicito: via express.static prenderebbero
+// un mime sbagliato (il .vbs finirebbe renderizzato come testo nel tab).
+const VLC_HELPER_DIR = __dirname + '/vlc-helper';
+app.get('/vlc-helper/acevlc-setup.bat', (req, res) => {
+  res.sendFile(VLC_HELPER_DIR + '/acevlc-setup.bat', {
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="acevlc-setup.bat"',
+    },
+  });
+});
+app.get('/vlc-helper/acevlc-launch.vbs', (req, res) => {
+  res.sendFile(VLC_HELPER_DIR + '/acevlc-launch.vbs', {
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="acevlc-launch.vbs"',
+    },
+  });
+});
+
 // ---------- Proxy same-origin per il player web (bypass CORS) ----------
 
 app.get('/stream-proxy/ts/:id', proxyTs);

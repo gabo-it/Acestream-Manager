@@ -344,14 +344,18 @@ Since v3.18.0 the web player's primary transport is the **engine's native HLS ou
 </details>
 
 <details>
-<summary>Clicking VLC does nothing (or just downloads the file)</summary>
+<summary>Clicking VLC opens an empty player window (or just downloads the file)</summary>
 
-VLC doesn't register a `vlc://` protocol handler on any OS — verified against the VLC 3.0.21 source: the Windows installer declares no URL protocol, the Linux `.desktop` file lists only mms/rtsp/rtp/rtmp/icy, and the only `vlc://` handling in VLC's own code is the special `vlc://quit`/`vlc://pause` options (nothing that could play a stream). This project therefore serves the one-channel `.m3u` **inline**: the browser hands it to the system's `.m3u` handler, which is VLC after a normal install.
+VLC doesn't register a `vlc://` protocol handler on any OS — verified against the VLC 3.0.21 source: the Windows installer declares no URL protocol, the Linux `.desktop` file lists only mms/rtsp/rtp/rtmp/icy, and the only `vlc://` handling in VLC's own code is the special `vlc://quit`/`vlc://pause` options (nothing that could play a stream). This project therefore serves the one-channel `.m3u` **inline**: the browser hands it to the system's `.m3u` handler.
 
-To make the click launch VLC directly, grant your browser a one-time permission:
+**Why an empty player window opens**: on Windows 10/11 the default `.m3u` handler is often the built-in **Media Player**, not VLC — so the browser's click launches Media Player, which can't play a live MPEG-TS network stream and just sits there. Two ways out:
+
+**Way 1 — Windows helper (recommended, one-time setup)**: on the watch page expand *"One-click setup"* and download the two helper files (`acevlc-setup.bat` + `acevlc-launch.vbs`), put them in the same folder on the PC where VLC is installed, and double-click `acevlc-setup.bat`. It registers a tiny `acevlc://` launcher for your Windows user only (HKCU registry, no admin rights, no software installed — it just tells Windows "acevlc:// → open vlc.exe with this URL"). From then on, the green **▶ Launch VLC now** link on every watch page starts VLC with the stream in a single click, and no file association matters. Keep the two files in their folder (the launcher points to them by path); move them → run the setup again. Note: Chrome/Edge may flag the `.bat` download as suspicious — click **Keep**.
+
+**Way 2 — no helper**: grant your browser a one-time permission *and* make VLC the `.m3u` default:
 
 - **Firefox**: when asked what to do with the file, choose **Open with VLC** and tick **Do this automatically** — every future click launches VLC.
-- **Chrome / Edge**: download it once, open the downloads panel, click the menu next to the file and enable **Always open files of this type** (if VLC isn't your OS default for `.m3u`, set it first: right-click the file → *Open with* → *Always*).
+- **Chrome / Edge**: download it once, open the downloads panel, click the menu next to the file and enable **Always open files of this type**, *then* make VLC the default `.m3u` app (right-click any downloaded `.m3u` → *Open with* → *Choose always VLC*) — otherwise "always open" keeps opening Media Player.
 - Otherwise the file lands in Downloads: double-click it to play.
 - **Android**: press **🔗 Copy URL** on the watch page — VLC for Android offers to play any stream URL it finds in the clipboard.
 - For real push playback with no protocol setup at all, register the device once under **Add-Ons → Remote VLC devices** and use *Send to VLC device*.
