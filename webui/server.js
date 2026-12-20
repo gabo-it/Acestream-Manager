@@ -858,18 +858,25 @@ app.get('/watch-direct', async (req, res) => {
   render(res, 'watch', { title: name, channel: { id: null, name, acestream_id: acestreamId }, streamUrl: tsUrl, tsProxyUrl, alternates: [] });
 });
 
-// Il pulsante "VLC" NON usa più lo schema vlc:// (VLC non lo registra come
-// gestore di default su nessun sistema operativo — serve un tool di terze
-// parti installato apposta, quindi cliccarlo di solito non faceva nulla).
-// Genera invece un piccolo file .m3u con quel solo canale, scaricabile: la
-// maggior parte delle installazioni di VLC si registra come gestore
-// predefinito per i file .m3u/.m3u8, quindi aprirlo (o farlo aprire in
-// automatico dal browser) avvia VLC in modo molto più affidabile.
+// Il pulsante "VLC" NON usa lo schema vlc:// — verificato contro il
+// sorgente di VLC 3.0.21: l'installer Windows non registra nessun protocollo
+// URL, il file .desktop Linux dichiara solo mms/rtsp/rtp/rtmp/icy, e
+// l'unico codice che tocca "vlc://" è il modulo idummy per le opzioni
+// speciali vlc://quit e vlc://pause — quindi un link vlc:// non solo non
+// verrebbe aperto dal browser: anche registrato a mano nel registry,
+// VLC non saprebbe riprodurlo. Genera invece un piccolo file .m3u con quel
+// solo canale, servito INLINE (non attachment): il file è un puntatore allo
+// stream, il suo scopo è essere aperto dal gestore .m3u di sistema — di
+// norma VLC — non finire scaricato in silenzio. Firefox mostra subito la
+// finestra "Apri con VLC / Salva"; Chrome ed Edge lo scaricano comunque, ma
+// il toggle "Apri sempre i file di questo tipo" nel pannello download
+// rende ogni click successivo un vero lancio di VLC. filename= resta per
+// chi sceglie di salvare il file.
 function sendSingleChannelM3U(res, name, acestreamId, streamUrl) {
   const body = `#EXTM3U\n#EXTINF:-1,${name}\n${streamUrl}\n`;
   const safeName = name.replace(/[^a-z0-9\- ]/gi, '').trim() || 'canale';
   res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-  res.setHeader('Content-Disposition', `attachment; filename="${safeName}.m3u"`);
+  res.setHeader('Content-Disposition', `inline; filename="${safeName}.m3u"`);
   res.send(body);
 }
 

@@ -339,9 +339,17 @@ Check Settings → "HTTP playback engine URL". If it's pointed at a plain AceStr
 </details>
 
 <details>
-<summary>Clicking VLC does nothing</summary>
+<summary>Clicking VLC does nothing (or just downloads the file)</summary>
 
-VLC doesn't register a `vlc://` protocol handler by default on any OS. This project downloads a one-channel `.m3u` file instead, which opens in VLC if it's your default `.m3u` handler (common after a normal install).
+VLC doesn't register a `vlc://` protocol handler on any OS — verified against the VLC 3.0.21 source: the Windows installer declares no URL protocol, the Linux `.desktop` file lists only mms/rtsp/rtp/rtmp/icy, and the only `vlc://` handling in VLC's own code is the special `vlc://quit`/`vlc://pause` options (nothing that could play a stream). This project therefore serves the one-channel `.m3u` **inline**: the browser hands it to the system's `.m3u` handler, which is VLC after a normal install.
+
+To make the click launch VLC directly, grant your browser a one-time permission:
+
+- **Firefox**: when asked what to do with the file, choose **Open with VLC** and tick **Do this automatically** — every future click launches VLC.
+- **Chrome / Edge**: download it once, open the downloads panel, click the menu next to the file and enable **Always open files of this type** (if VLC isn't your OS default for `.m3u`, set it first: right-click the file → *Open with* → *Always*).
+- Otherwise the file lands in Downloads: double-click it to play.
+- **Android**: press **🔗 Copy URL** on the watch page — VLC for Android offers to play any stream URL it finds in the clipboard.
+- For real push playback with no protocol setup at all, register the device once under **Add-Ons → Remote VLC devices** and use *Send to VLC device*.
 </details>
 
 <details>

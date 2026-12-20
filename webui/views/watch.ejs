@@ -76,7 +76,20 @@
        class="flex-1 text-center rounded-lg border border-slate-800 hover:bg-slate-800 transition px-4 py-2 text-sm font-medium">
       <%= t('watch.open_aceplayer') %>
     </a>
+    <button type="button" id="copy-stream-btn" data-copy-url="<%= streamUrl %>"
+            class="flex-1 text-center rounded-lg border border-slate-800 hover:bg-slate-800 transition px-4 py-2 text-sm font-medium">
+      <%= t('watch.copy_url') %>
+    </button>
   </div>
+
+  <!-- Il file .m3u è servito inline apposta: il browser lo passa al gestore
+       .m3u di sistema (VLC) invece di scaricarlo in silenzio. Il permesso
+       una tantum del browser lo rende un vero lancio a ogni click — il
+       suggerimento qui sotto lo spiega passo per passo. -->
+  <details class="mt-2 text-xs text-slate-500">
+    <summary class="cursor-pointer select-none hover:text-slate-400 transition"><%= t('watch.vlc_once_title') %></summary>
+    <p class="mt-1.5 leading-relaxed"><%= t('watch.vlc_once_hint') %></p>
+  </details>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
@@ -554,6 +567,28 @@
     startPlayer();
 
     window.addEventListener('beforeunload', function () { releaseWakeLock(); destroyPlayer(); });
+  })();
+</script>
+
+<script>
+  // "Copy URL": mette negli appunti l'URL dello stream (lo stesso che finisce
+  // dentro il file .m3u). VLC for Android propone da solo la riproduzione
+  // quando rileva un URL di stream negli appunti; su desktop l'URL copiato
+  // serve per Media → Open Network Stream. copy.js (caricato dal layout)
+  // copre anche i contesti non sicuri (HTTP su IP di rete locale), dove
+  // navigator.clipboard non esiste.
+  (function () {
+    var btn = document.getElementById('copy-stream-btn');
+    if (!btn || typeof copyToClipboard !== 'function') return;
+    var original = btn.textContent;
+    var restoreTimer = null;
+    btn.addEventListener('click', function () {
+      copyToClipboard(btn.getAttribute('data-copy-url')).then(function () {
+        btn.textContent = <%- JSON.stringify(t('watch.url_copied')) %>;
+        if (restoreTimer) clearTimeout(restoreTimer);
+        restoreTimer = setTimeout(function () { btn.textContent = original; }, 1600);
+      }).catch(function () { /* clipboard negata dal browser: niente da fare */ });
+    });
   })();
 </script>
 
