@@ -67,6 +67,38 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.json({ limit: '2mb' }));
 app.use(express.static(__dirname + '/public'));
 
+// ---------- CORS per i lettori esterni della playlist ----------
+//
+// Le app TV (SS-IPTV su Hisense/LG/Samsung, portali IPTV in generale)
+// girano nel browser del televisore e caricano la playlist "da link
+// esterno" con una XHR dal contesto web dell'app: senza l'header
+// "Access-Control-Allow-Origin" nella risposta il browser della TV
+// blocca la richiesta prima ancora di mostrare i canali. Il sintomo
+// tipico è che curl (o il PC) vede la playlist mentre la TV no.
+//
+// App self-hosted su LAN: apriamo le letture (GET/HEAD/OPTIONS) a
+// qualunque origine — include anche /playlist.m3u8, /epg.xml e i
+// proxy di stream in streamProxy.js. Le mutazioni (POST/PUT/DELETE)
+// restano senza header CORS: da altri siti il browser le blocca come
+// sempre, solo la webui stessa (stessa origine) può inviarle.
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS') {
+    // Preflight (una XHR con header custom lo scatena anche per una
+    // semplice GET). Eco degli header richiesti invece del wildcard:
+    // le vecchie WebKit delle Smart TV non supportano "*" in
+    // Access-Control-Allow-Headers.
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+    return res.status(204).end();
+  }
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  next();
+});
+
 const APP_VERSION = require('./package.json').version;
 
 // Per le rotte che rispondono con testo/JSON grezzo (errori 404/400/500) senza

@@ -362,6 +362,22 @@ VLC doesn't register a `vlc://` protocol handler on any OS — verified against 
 </details>
 
 <details>
+<summary>Smart TV app (SS-IPTV on Hisense, other IPTV portals) can't load the playlist</summary>
+
+TV portal apps run inside the TV's own browser engine and fetch external playlists with an XHR from the app's web context, so the server must answer with CORS headers. Since v3.20.0 `/playlist.m3u8` and `/epg.xml` (and the stream proxy endpoints) send `Access-Control-Allow-Origin: *` on every GET/HEAD and answer OPTIONS preflights — POST/PUT/DELETE stay locked to the webui's own origin. Verify from any PC:
+
+```bash
+curl -I -H "Origin: http://ss-iptv.com" http://<server-ip>:4000/playlist.m3u8
+```
+
+The response must include `Access-Control-Allow-Origin: *`. If it does and the TV still shows no channels (or lists channels that won't play), the remaining blocker is usually **reachability, not CORS**:
+
+- The **stream URLs inside the playlist** are built from the "M3U/TS playlist URL" set in Settings (normally acexy). If that field still holds `http://acexy:8080` (the Docker-internal name) or `localhost`, the TV loads the channel list but every stream fails — set it to the host's LAN address, e.g. `http://192.168.1.50:8080`.
+- Same for the **HLS playlist** (`/playlist.m3u8?format=hls`): the "Public engine URL" in Settings must be the host's LAN address (e.g. `http://192.168.1.50:6677`), since the TV fetches the engine directly.
+- SS-IPTV caches playlists — force a playlist refresh in the app after changing anything on the server.
+</details>
+
+<details>
 <summary>AcePlayer shows "engine_not_connected"</summary>
 
 `acestream://` links expect a *local* engine on your device, not a remote one — use the HTTP or VLC download buttons instead.

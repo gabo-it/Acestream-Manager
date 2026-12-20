@@ -364,6 +364,7 @@ const STRINGS = {
     'playlist.via': 'Via',
     'playlist.ts_title': 'MPEG-TS (recommended)',
     'playlist.ts_desc': 'Goes through acexy: supports multiple clients on the same channel at once and is more resilient. Compatible with VLC and most desktop/mobile IPTV players.',
+    'playlist.tv_apps_hint': "TV portal apps (e.g. SS-IPTV on Hisense/LG/Samsung TVs) load this link from inside the TV's own app — the playlist and EPG endpoints send permissive CORS headers, so an external URL works as-is. The stream URLs inside must be reachable from the TV too: in Settings, make sure the M3U/TS playlist URL is the server's LAN address (e.g. http://192.168.1.50:8080), not localhost or a container name.",
     'playlist.hls_title': 'HLS (for Smart TV / browser)',
     'playlist.hls_desc': "Uses the engine's native endpoint (/ace/manifest.m3u8), a format often required by Smart TVs and web players expecting a real HLS manifest. Only one client at a time per channel (doesn't go through acexy).",
     'playlist.hls_not_configured': 'First configure the public engine URL in',
